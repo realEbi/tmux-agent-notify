@@ -2,9 +2,7 @@
 # Activate the terminal and select the tmux pane from a notification click.
 # Notification clicks run with launchd's minimal PATH, which has no Homebrew.
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin"
-bundle=${1-}
-socket=${2-}
-pane=${3-}
+bundle=${1-} socket=${2-} pane=${3-}
 
 name_walk() {
   local name result
@@ -19,9 +17,8 @@ name_walk() {
   return 0
 }
 
-# The bundle id is put into the AppleScript text, so one with a quote or a
-# backslash is not used. Without one, the first known terminal that is running
-# is activated.
+# The bundle id goes into the AppleScript text, so one with a quote or a
+# backslash is not used.
 if [ -n "$bundle" ] && ! printf '%s' "$bundle" | grep -q '["\\]'; then
   osascript -e "tell application id \"$bundle\" to activate" || true
 else

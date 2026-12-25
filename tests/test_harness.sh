@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Self-tests for the harness and the fakes.
 set -u
 source "$(dirname "$0")/harness.sh"
 
@@ -105,7 +104,6 @@ test_harness_osa_name_changes() {
   assert_stdout_trimmed 'Finder'
 }
 
-# A process that is already running sees the new value: the point of fake_set.
 test_harness_running_process_sees_change() {
   harness_use_fakes
   fake_set tmux-capture before
@@ -157,7 +155,6 @@ test_harness_notifier_arg() {
   assert_notifier_arg -message app
   assert_notifier_arg -group g2 2
   assert_notifier_arg -message other 2
-  # A value that is only part of another argument does not match.
   if (assert_notifier_arg -message agent) 2>/dev/null; then
     echo "assert_notifier_arg matched text from another argument" >&2
     exit 1
@@ -178,7 +175,6 @@ test_harness_wait_until() {
   (sleep 0.3; : > "$FAKE_LOG/late") &
   wait_until 3 test -f "$FAKE_LOG/late" || { echo "wait_until missed the file" >&2; exit 1; }
   wait
-  # The limit is wall-clock time: slow tries do not stretch it.
   SECONDS=0
   if wait_until 1 sh -c 'sleep 0.5; false'; then
     echo "wait_until succeeded on a command that fails" >&2
@@ -202,16 +198,13 @@ test_harness_no_watchers() {
   harness_use_fakes
   local pane="%h$$"
   assert_no_watchers "$pane"
-  # Stands in for "bin/notify --watch <agent> <pane> ...". Exits within the grace period.
   bash -c 'sleep 1; :' fake-notify --watch cursor "$pane" title &
   wait_for_watchers "$pane" 1
   assert_no_watchers "$pane"
   wait
-  # One that stays alive is reported within the time limit, and stopped.
   bash -c 'trap "kill %1" TERM; sleep 30 & wait' fake-notify --watch cursor "$pane" title &
   local pid=$!
   local ok=0
-  # A different pane id that merely starts with the same text is not matched.
   assert_no_watchers "${pane}9"
   SECONDS=0
   (assert_no_watchers "$pane") 2>/dev/null || ok=1

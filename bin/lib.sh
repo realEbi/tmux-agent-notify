@@ -1,21 +1,16 @@
 # Shared by notify and install. Source it; do not run it.
+# Adapters source it too, so they work when a test loads one on its own. Load
+# it once only: a second load would reset PANE_FILE under a running watcher.
+[ -n "${TMUX_AGENT_NOTIFY_LIB-}" ] && return 0
+TMUX_AGENT_NOTIFY_LIB=1
 LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 
-# Talk to the tmux server the agent runs under.
 tmux_cmd() {
-  if [ -n "${TMUX-}" ]; then
-    tmux -S "${TMUX%%,*}" "$@"
-  else
-    tmux "$@"
-  fi
+  if [ -n "${TMUX-}" ]; then tmux -S "${TMUX%%,*}" "$@"; else tmux "$@"; fi
 }
 
-# Source the adapter for an agent. The name becomes part of a path, so only
-# lowercase letters are accepted. Fails when there is no such adapter.
 load_adapter() {
-  case $1 in
-    '' | *[!abcdefghijklmnopqrstuvwxyz]*) return 1 ;;
-  esac
+  case $1 in '' | *[!abcdefghijklmnopqrstuvwxyz]*) return 1 ;; esac
   [ -f "$LIB_DIR/agents/$1.sh" ] || return 1
   . "$LIB_DIR/agents/$1.sh"
 }
@@ -34,9 +29,7 @@ terminal_is_front() {
     return
   fi
   front=$(osascript -e 'tell application "System Events" to get name of first application process whose frontmost is true') || return 1
-  case "$front" in
-    Terminal|iTerm2|Ghostty|WezTerm|kitty|Alacritty) return 0 ;;
-  esac
+  case "$front" in Terminal|iTerm2|Ghostty|WezTerm|kitty|Alacritty) return 0 ;; esac
   return 1
 }
 
@@ -48,9 +41,10 @@ pane_is_visible() {
   [ "$active" = 1 ] && [ "$window" = 1 ] && [ "${attached:-0}" -ge 1 ] 2>/dev/null
 }
 
-# Post a notification. Clicking it runs focus-pane for the given pane. When
-# terminal-notifier is missing or fails, osascript posts it instead, and a
-# click then cannot reach the pane.
+looking_at() { terminal_is_front && pane_is_visible "$1"; }
+
+# Post a notification. Clicking it runs focus-pane. When terminal-notifier is
+# missing or fails, osascript posts it instead, and a click cannot reach the pane.
 notify() {
   local title=$1 body=$2 group=$3 pane=$4 socket= click
   [ -n "${TMUX-}" ] && socket=${TMUX%%,*}
@@ -61,60 +55,57 @@ notify() {
 end run' -- "$title" "$body" Glass || true
 }
 
-# number_or VALUE DEFAULT
-# Print VALUE when it is a decimal number that is not negative, like 2, 0.5 or
-# .5. Print DEFAULT for anything else.
+# Print VALUE when it is a non-negative decimal, else DEFAULT.
 number_or() {
-  local number='^([0-9]+(\.[0-9]*)?|\.[0-9]+)$'
-  if [[ $1 =~ $number ]]; then
-    printf '%s\n' "$1"
-  else
-    printf '%s\n' "$2"
-  fi
+  [[ $1 =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] && printf '%s\n' "$1" || printf '%s\n' "$2"
 }
 
-# count_or VALUE DEFAULT
-# Print VALUE when it is a whole number above zero, of nine digits at most so
-# that shell arithmetic can hold it. Print DEFAULT for anything else.
+# Print VALUE when it is a whole number above zero, of nine digits at most.
 count_or() {
-  local count='^[0-9]{1,9}$'
-  if [[ $1 =~ $count ]] && [ "$((10#$1))" -gt 0 ]; then
+  if [[ $1 =~ ^[0-9]{1,9}$ ]] && [ "$((10#$1))" -gt 0 ]; then
     printf '%s\n' "$((10#$1))"
   else
     printf '%s\n' "$2"
   fi
 }
 
-# One watcher per pane. A watcher that sees its prompt writes its process id to
-# the pane file, and an earlier one stops when it reads another id there.
-# PANE_FILE is empty until then, and stays empty when the file cannot be
-# written; the watcher then runs without the check.
+# eval jq @sh assignments. Payload text is never executed.
+json_eval() { eval "$(printf '%s' "$1" | jq -r "$2" 2>/dev/null)"; }
+
+# True when MARKER is in the last three non-blank lines of SCREEN, ignoring
+# case: Claude Code 2.1.358 changed "Esc to cancel" to "esc to cancel". Three
+# lines, because a narrow pane wraps the footer; the same words further up, in
+# the conversation, do not count.
+footer_has() {
+  local line a= b= c= footer marker
+  while IFS= read -r line; do
+    [[ $line == *[![:space:]]* ]] || continue
+    a=$b b=$c c=$line
+  done <<<"$1"
+  # tr, because bash 3.2 has no ${var,,}.
+  footer=$(printf '%s\n%s\n%s' "$a" "$b" "$c" | tr '[:upper:]' '[:lower:]')
+  marker=$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')
+  [[ $footer == *"$marker"* ]]
+}
+
+# One watcher per pane. A watcher that sees its prompt writes its pid; an
+# earlier one stops when it reads another id. PANE_FILE stays empty when the
+# file cannot be written; the watcher then runs without the check.
 PANE_FILE=
 
-# pane_file PREFIX PANE
-# Print the path of a file for the pane. It is named after the tmux socket and
-# the pane id, because every tmux server has a pane %0. Characters other than
-# letters and digits (and % in the pane id, which looks like %12) are replaced,
-# and both parts are cut short, so the name cannot point outside the directory
-# or grow too long.
+# Named after the tmux socket and pane id: every server has a pane %0.
 pane_file() {
   local dir="${TMPDIR:-/tmp}/tmux-agent-notify" socket= pane
   local safe=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
   [ -n "${TMUX-}" ] && socket=${TMUX%%,*}
   socket=${socket//[!$safe]/_}
   pane=${2//[!%$safe]/_}
-  # The end of a socket path is the part that differs between servers.
   [ "${#socket}" -gt 100 ] && socket=${socket:$((${#socket} - 100))}
   printf '%s\n' "$dir/$1-$socket-${pane:0:40}"
 }
 
-# hold FILE: write this process's id to FILE. Fails when it cannot be written.
-hold() {
-  { mkdir -p "${1%/*}" && printf '%s\n' "$$" >"$1"; } 2>/dev/null
-}
+hold() { { mkdir -p "${1%/*}" && printf '%s\n' "$$" >"$1"; } 2>/dev/null; }
 
-# True when FILE holds the id of another watcher. A file that is missing or
-# unreadable does not count: a duplicate is better than no notification.
 held_by_other() {
   local holder=
   [ -n "$1" ] || return 1
@@ -122,7 +113,6 @@ held_by_other() {
   [ -n "$holder" ] && [ "$holder" != "$$" ]
 }
 
-# Remove FILE when it still holds this watcher's id.
 let_go() {
   local holder=
   [ -n "$1" ] || return 0
@@ -132,43 +122,26 @@ let_go() {
   fi
 }
 
-# Take over the pane.
 pane_claim() {
   local file
   file=$(pane_file pane "$1")
   hold "$file" && PANE_FILE=$file
   return 0
 }
-
 pane_taken() { held_by_other "$PANE_FILE"; }
 pane_release() { let_go "$PANE_FILE"; }
 
-# The turn file holds a token for the agent's current turn in the pane: the id
-# of the hook that started it. The turn watcher runs while its token is there.
+turn_start() { hold "$(pane_file turn "$1")" && printf '%s\n' "$$"; return 0; }
+turn_end() { rm -f "$(pane_file turn "$1")" 2>/dev/null; return 0; }
 
-# turn_start PANE: start a turn and print its token. Prints nothing when the
-# file cannot be written.
-turn_start() {
-  hold "$(pane_file turn "$1")" && printf '%s\n' "$$"
-  return 0
-}
-
-turn_end() {
-  rm -f "$(pane_file turn "$1")" 2>/dev/null
-  return 0
-}
-
-# Print the words of a ps start time with single spaces, as ps pads them.
 squeeze() {
   local words
   read -r -a words <<<"$1"
   printf '%s\n' "${words[*]-}"
 }
 
-# pane_agent PANE
-# Print the id and start time of the agent this hook runs under: the hook's
-# ancestor whose parent is the pane's shell. Prints nothing when there is no
-# such process, as when the agent runs hooks in a background process.
+# Print the id and start time of the agent this hook runs under: the ancestor
+# whose parent is the pane's shell. Empty when hooks run in a background process.
 pane_agent() {
   local shell listing pid ppid start pid_of=() start_of=() at=$PPID hops=0
   shell=$(tmux_cmd display-message -p -t "$1" '#{pane_pid}' 2>/dev/null) || return 0
@@ -187,19 +160,36 @@ pane_agent() {
   done
 }
 
-# process_alive PID START: true while process PID is the one that started at
-# START. An id the system has given to a newer process does not count.
 process_alive() {
   local now
   now=$(ps -o lstart= -p "$1" 2>/dev/null) || return 1
   [ "$(squeeze "$now")" = "$2" ]
 }
 
-# turn_is PANE TOKEN: true while TOKEN is the pane's turn. An empty token, from
-# a file that could not be written, is always current.
+# An empty token, from a file that could not be written, is always current.
 turn_is() {
   local holder=
   [ -n "$2" ] || return 0
   { read -r holder <"$(pane_file turn "$1")"; } 2>/dev/null || return 1
   [ "$holder" = "$2" ]
+}
+
+folder_name() {
+  local folder=$1
+  while [[ $folder == */ ]]; do folder=${folder%/}; done
+  printf '%s\n' "${folder##*/}"
+}
+
+watch_settings() {
+  delay=$(number_or "${NOTIFY_APPROVAL_DELAY-}" 0.4)
+  interval=$(number_or "${NOTIFY_APPROVAL_INTERVAL-}" 0.5)
+  slow=$(number_or "${NOTIFY_APPROVAL_SLOW_INTERVAL-}" 2)
+  polls=$(count_or "${NOTIFY_APPROVAL_POLLS-}" 240)
+  appear=$(count_or "${NOTIFY_APPROVAL_APPEAR_POLLS-}" 40)
+  max=$(count_or "${NOTIFY_APPROVAL_MAX_SECONDS-}" 3600)
+}
+
+poll_sleep() {
+  i=$((i + 1))
+  if [ "$i" -lt "$polls" ]; then sleep "$interval"; else sleep "$slow"; fi
 }

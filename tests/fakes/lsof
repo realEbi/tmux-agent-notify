@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# lsof -a -d cwd -p PID[,PID...] -Fpn
-# Prints p<pid>, fcwd and n<directory> for each PID that has a file
-# lsof-cwd-PID in FAKE_STATE (see fake_set), in the order given.
 mkdir -p "$FAKE_LOG"
 printf '%s\n' "$*" >> "$FAKE_LOG/lsof"
 pids= previous= status=0

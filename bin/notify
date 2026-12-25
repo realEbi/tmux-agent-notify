@@ -1,24 +1,15 @@
 #!/usr/bin/env bash
-# Hook entry point for every agent: notify <agent> <hook-event>, payload on stdin.
-# The adapter in agents/<agent>.sh reads the payload; this script decides
-# whether to notify. Always answers {}, so the agent carries on as usual.
+# Hook entry point: notify <agent> <hook-event>, payload on stdin. Always answers {}.
 . "$(cd "$(dirname "$0")" && pwd -P)/lib.sh"
 
-# Background watcher: wait for the agent's prompt, then notify once you look away.
-# Stops quietly when the prompt goes away, the pane cannot be read, another
-# watcher takes over the pane, or time runs out.
+# Wait for the agent's prompt, then notify once you look away. Stops when the
+# prompt goes away, the pane cannot be read, another watcher takes over, or time runs out.
 watch() {
   local agent=${1-} pane=${2-} title=${3-} body=${4-} group=${5-} detail=${6-}
   local delay interval slow polls appear max
   local seen=0 claimed=0 missed=0 i=0 screen
 
-  delay=$(number_or "${NOTIFY_APPROVAL_DELAY-}" 0.4)
-  interval=$(number_or "${NOTIFY_APPROVAL_INTERVAL-}" 0.5)
-  slow=$(number_or "${NOTIFY_APPROVAL_SLOW_INTERVAL-}" 2)
-  polls=$(count_or "${NOTIFY_APPROVAL_POLLS-}" 240)
-  appear=$(count_or "${NOTIFY_APPROVAL_APPEAR_POLLS-}" 40)
-  max=$(count_or "${NOTIFY_APPROVAL_MAX_SECONDS-}" 3600)
-
+  watch_settings
   load_adapter "$agent" || return 0
   SECONDS=0
   trap pane_release EXIT
@@ -26,7 +17,6 @@ watch() {
   if [ "${AGENT_PROMPT_APPEARS_LATER-}" = 1 ]; then
     sleep "$delay"
   else
-    # The prompt is up already, so a pane without it means the wait is over.
     seen=1
   fi
   while [ "$SECONDS" -lt "$max" ]; do
@@ -35,13 +25,10 @@ watch() {
     screen=$(tmux_cmd capture-pane -p -t "$pane" 2>/dev/null) || return 0
     if agent_prompt_on_screen "$screen" "$detail"; then
       seen=1 missed=0
-      # Take the pane only now, with this watcher's own prompt in sight. A
-      # watcher that never sees its prompt must not stop one that still does.
-      if [ "$claimed" = 0 ]; then
-        claimed=1
-        pane_claim "$pane"
-      fi
-      if ! terminal_is_front || ! pane_is_visible "$pane"; then
+      # Claim only with this watcher's prompt in sight, so a watcher that never
+      # sees its prompt cannot stop one that still does.
+      if [ "$claimed" = 0 ]; then claimed=1; pane_claim "$pane"; fi
+      if ! looking_at "$pane"; then
         notify "$title" "$body" "$group" "$pane"
         return 0
       fi
@@ -51,37 +38,22 @@ watch() {
       missed=$((missed + 1))
       [ "$missed" -ge 2 ] && return 0
     elif [ $((i + 1)) -ge "$appear" ]; then
-      # The prompt never appeared.
       return 0
     fi
-    # Poll fast at first, then slowly for as long as the prompt stays up.
-    i=$((i + 1))
-    if [ "$i" -lt "$polls" ]; then
-      sleep "$interval"
-    else
-      sleep "$slow"
-    fi
+    poll_sleep
   done
 }
 
-# Background watcher for a whole turn, for a prompt that has no hook of its own
-# (agent_prompt_on_screen with KIND question). Notifies once for each time the
-# prompt shows up while you look away. Stops when the turn file no longer holds
-# TOKEN (the turn ended, or a newer one started), the pane cannot be read, or
-# the agent process AGENT_PID, started at AGENT_START, is gone. Without an
-# agent process it stops after NOTIFY_TURN_MAX_SECONDS instead. Never takes the
-# pane, so approval watchers are left alone.
+# Watch a whole turn for a prompt that has no hook of its own. Notifies once
+# each time the prompt shows up while you look away. Never takes the pane.
 watch_turn() {
   local agent=${1-} pane=${2-} title=${3-} body=${4-} group=${5-} token=${6-}
   local agent_pid=${7-} agent_start=${8-}
-  local interval slow polls max
+  local delay interval slow polls appear max
   local seen=0 told=0 missed=0 i=0 screen
 
-  interval=$(number_or "${NOTIFY_APPROVAL_INTERVAL-}" 0.5)
-  slow=$(number_or "${NOTIFY_APPROVAL_SLOW_INTERVAL-}" 2)
-  polls=$(count_or "${NOTIFY_APPROVAL_POLLS-}" 240)
+  watch_settings
   max=$(count_or "${NOTIFY_TURN_MAX_SECONDS-}" 86400)
-
   load_adapter "$agent" || return 0
   SECONDS=0
   while true; do
@@ -94,26 +66,19 @@ watch_turn() {
     screen=$(tmux_cmd capture-pane -p -t "$pane" 2>/dev/null) || return 0
     if agent_prompt_on_screen "$screen" '' question; then
       seen=1 missed=0
-      if [ "$told" = 0 ] && { ! terminal_is_front || ! pane_is_visible "$pane"; }; then
+      if [ "$told" = 0 ] && ! looking_at "$pane"; then
         notify "$title" "$body" "$group" "$pane"
         told=1
       fi
     elif [ "$seen" = 1 ]; then
-      # Two misses in a row: the prompt was answered. The next one notifies again.
       missed=$((missed + 1))
       [ "$missed" -ge 2 ] && seen=0 told=0 missed=0
     fi
-    i=$((i + 1))
-    if [ "$i" -lt "$polls" ]; then
-      sleep "$interval"
-    else
-      sleep "$slow"
-    fi
+    poll_sleep
   done
 }
 
-# Run this script again as a watcher, in its own session so it outlives the
-# hook. Its output goes to /dev/null so the agent does not wait for it.
+# Re-run this script as a watcher in its own session so it outlives the hook.
 # perl, because macOS ships it and has no setsid command.
 spawn() {
   perl -MPOSIX -e 'defined(my $pid = fork) or exit 1; if ($pid) { exit } setsid; exec @ARGV' \
@@ -121,54 +86,34 @@ spawn() {
 }
 
 case ${1-} in
-  --watch)
-    shift
-    watch "$@"
-    exit 0
-    ;;
-  --watch-turn)
-    shift
-    watch_turn "$@"
-    exit 0
-    ;;
+  --watch) shift; watch "$@"; exit 0 ;;
+  --watch-turn) shift; watch_turn "$@"; exit 0 ;;
 esac
 
 agent=${1-} event=${2-}
 input=$(cat)
 
-# An adapter with agent_locate can find the pane itself, so it is also asked
-# when the hook's own environment names none.
 if load_adapter "$agent" && { [ -n "${TMUX_PANE-}" ] || declare -F agent_locate >/dev/null; }; then
   kind= session= folder= detail= title=
   agent_parse "$event" "$input"
-  # The hook may run outside the agent's pane. The adapter then replaces TMUX,
-  # TMUX_PANE and __CFBundleIdentifier with those of the session, for the rest
-  # of this run, the watcher and the click.
   if [ -n "$kind" ] && declare -F agent_locate >/dev/null; then
     agent_locate
   fi
-  # No pane, no notification.
   [ -n "${TMUX_PANE-}" ] || kind=
 
-  # The folder is the last part of the path, e.g. /a/b/ -> b.
-  while [[ $folder == */ ]]; do
-    folder=${folder%/}
-  done
-  folder=${folder##*/}
+  folder=$(folder_name "$folder")
   group="$agent-${session:-unknown}"
 
   case $kind in
     finished | failed | ended)
-      # ended closes the turn without notifying, as for a turn you interrupt.
       turn_end "$TMUX_PANE"
-      # Stay quiet when you are already looking at this pane.
-      if [ "$kind" != ended ] && ! { terminal_is_front && pane_is_visible "$TMUX_PANE"; }; then
+      if [ "$kind" != ended ] && ! looking_at "$TMUX_PANE"; then
         notify "$title" "${folder:-agent}" "$group" "$TMUX_PANE"
       fi
       ;;
     turn)
-      # Written here, before the watcher starts, so a turn that ends at once
-      # still stops it. A file that cannot be written leaves the token empty.
+      # Written before the watcher starts, so a turn that ends at once still
+      # stops it.
       token=$(turn_start "$TMUX_PANE")
       agent_proc=$(pane_agent "$TMUX_PANE")
       spawn --watch-turn "$agent" "$TMUX_PANE" "$title" "${folder:-agent}" "$group" "$token" \

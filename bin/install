@@ -1,42 +1,23 @@
 #!/usr/bin/env bash
 # Add this checkout's hooks to each agent's config file, keeping any other hooks.
-# Usage: install [agent...]. With no arguments: every agent whose config
-# directory exists.
 resolve_dir() {
   local source=$1
   while [ -L "$source" ]; do
     local dir target
     dir=$(cd "$(dirname "$source")" && pwd -P)
     target=$(readlink "$source")
-    case "$target" in
-      /*) source=$target ;;
-      *) source=$dir/$target ;;
-    esac
+    case "$target" in /*) source=$target ;; *) source=$dir/$target ;; esac
   done
   cd "$(dirname "$source")" && pwd -P
 }
 
-fail() {
-  printf 'install: %s\n' "$1" >&2
-  exit 1
-}
+fail() { printf 'install: %s\n' "$1" >&2; exit 1; }
 
 bin_dir=$(resolve_dir "$0")
 . "$bin_dir/lib.sh"
 
-# Merge the hooks into the current file, read from stdin. $notify is the path
-# as it is written in the command, and $hooks is the output of agent_hooks.
-# First remove the entries an earlier install left, under every event, and
-# this checkout's entries for hooks the agent no longer uses. Then, for each
-# hook, append an entry unless one with that exact command is there. Other
-# hooks and keys are kept. A file with nothing but whitespace in it counts as
-# {}. jq fails, leaving the file untouched, when the file does not have the
-# expected shape.
 merge='
   ($hooks | [split("\n")[] | select(. != "") | split("\t")[0]]) as $events |
-  # True for an entry whose command an earlier install wrote: the old scripts,
-  # or notify in another checkout of this tool. Single quotes are ignored.
-  # The form written now is never stale.
   def stale:
     ($bin | gsub($quote; "")) as $here
     | (.command? | strings | select(startswith($notify + " ") | not) | gsub($quote; "")
@@ -45,14 +26,12 @@ merge='
          or ((capture("^(?<bin>/(.*/)?tmux-(cursor|agent)-notify/bin)/notify [a-z]+ [A-Za-z]+$")
               | .bin != $here) // false)
       ) // false;
-  # True for an entry this checkout wrote for a hook the agent no longer uses.
   ("\($notify) \($agent) ") as $ours |
   def dropped:
     (.command? | strings | select(startswith($ours)) | ltrimstr($ours)
      | test("^[A-Za-z]+$") and (IN($events[]) | not)) // false;
   def gone: stale or dropped;
   def stale_group: (.hooks? | arrays | any(.[]; gone)) // false;
-  # nested: a group keeps its other hooks, and goes when none is left.
   def clean:
     if $shape == "flat" then map(select(gone | not))
     else map(if stale_group then .hooks |= map(select(gone | not)) | select(.hooks != []) else . end)
@@ -86,9 +65,6 @@ merge='
       (.; add($event; $matcher // ""))
 '
 
-# install_agent AGENT
-# Update one agent's config file. Run in a subshell: the adapter's settings
-# stay inside it, and fail ends only this agent.
 install_agent() {
   local agent=$1 dest dir notify current mode= merged tmp
   load_adapter "$agent" || fail "unknown agent: $agent"
@@ -96,20 +72,13 @@ install_agent() {
   dir=$(dirname "$dest")
   mkdir -p "$dir" || fail "cannot create $dir"
 
-  # Claude Code and Codex run the command through a shell; Cursor's is written
-  # unquoted.
+  # Claude Code and Codex run the command through a shell; Cursor's is unquoted.
   notify=$bin_dir/notify
   [ "$AGENT_CONFIG_SHAPE" = nested ] && notify=$(shell_quote "$notify")
 
   current='{}'
-  if [ -s "$dest" ]; then
-    current=$(cat "$dest") || fail "cannot read $dest"
-  fi
-  # The new file gets the permission bits of the one it replaces (of the file
-  # a symlink points at, not of the link). A file that is new keeps mktemp's.
-  if [ -e "$dest" ]; then
-    mode=$(stat -L -f %Lp "$dest") || fail "cannot read the mode of $dest"
-  fi
+  if [ -s "$dest" ]; then current=$(cat "$dest") || fail "cannot read $dest"; fi
+  if [ -e "$dest" ]; then mode=$(stat -L -f %Lp "$dest") || fail "cannot read the mode of $dest"; fi
   merged=$(printf '%s' "$current" | jq -s --arg bin "$bin_dir" --arg notify "$notify" \
     --arg agent "$agent" --arg shape "$AGENT_CONFIG_SHAPE" --arg hooks "$(agent_hooks)" --arg quote "'" "$merge") ||
     fail "cannot update $dest; left unchanged"
@@ -120,7 +89,6 @@ install_agent() {
     fail "cannot write $dest"
   fi
   printf '%s: %s\n' "$agent" "$dest"
-  # What is left for you to do, when the adapter has something to say.
   if [ -n "${AGENT_INSTALL_NOTE-}" ]; then
     printf '  %s\n' "$AGENT_INSTALL_NOTE"
   fi
@@ -129,7 +97,6 @@ install_agent() {
 # jq must also run: one that is on PATH but broken counts as missing.
 command -v jq >/dev/null 2>&1 && jq -n . >/dev/null 2>&1 || fail 'jq not found'
 
-# No agent named: take each adapter whose config directory exists.
 if [ $# -eq 0 ]; then
   for file in "$bin_dir"/agents/*.sh; do
     agent=${file##*/}
@@ -139,23 +106,13 @@ if [ $# -eq 0 ]; then
   [ $# -gt 0 ] || fail 'no agent config directory found; name an agent, for example: install claude'
 fi
 
-# Check every name before anything is written.
-for agent in "$@"; do
-  (load_adapter "$agent") || fail "unknown agent: $agent"
-done
+for agent in "$@"; do (load_adapter "$agent") || fail "unknown agent: $agent"; done
 
-# An agent named twice is installed once. Names are lowercase letters only, so
-# they can be kept in one space-separated list.
 agents=
 for agent in "$@"; do
-  case " $agents " in
-    *" $agent "*) ;;
-    *) agents="$agents $agent" ;;
-  esac
+  case " $agents " in *" $agent "*) ;; *) agents="$agents $agent" ;; esac
 done
 
 status=0
-for agent in $agents; do
-  (install_agent "$agent") || status=1
-done
+for agent in $agents; do (install_agent "$agent") || status=1; done
 exit "$status"
